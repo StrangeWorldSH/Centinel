@@ -1,0 +1,6 @@
+{
+  "name": "Centinela",
+  "description": "Consola web autónoma de cinco agentes Gemini con captura de pantalla bajo permiso, control del entorno en tiempo real, freno instantáneo con Escape y registro de auditoría.",
+  "requestFramePermissions": ["display-capture"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
