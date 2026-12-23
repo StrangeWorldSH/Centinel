@@ -13,6 +13,7 @@ interface AuditLogTableProps {
 const LEVEL_OPTIONS: Array<{ id: "todos" | LogLevel; label: string }> = [
   { id: "todos", label: "Todos" },
   { id: "action", label: "Acciones" },
+  { id: "rotation", label: "Rotaciones" },
   { id: "security", label: "Seguridad" },
   { id: "escape", label: "Escape" },
   { id: "error", label: "Errores" },
@@ -22,6 +23,8 @@ function getLevelText(level: LogLevel): string {
   switch (level) {
     case "action":
       return "Acción";
+    case "rotation":
+      return "Rotación";
     case "security":
       return "Seguridad";
     case "escape":
@@ -39,6 +42,8 @@ function getLevelClass(level: LogLevel): string {
   switch (level) {
     case "action":
       return "text-blue-700 font-medium";
+    case "rotation":
+      return "text-amber-700 font-semibold";
     case "security":
       return "text-amber-700 font-medium";
     case "escape":
@@ -52,16 +57,16 @@ function getLevelClass(level: LogLevel): string {
 export function AuditLogTable({ logs, instruction, onClearLogs, compact = false }: AuditLogTableProps) {
   const [query, setQuery] = useState("");
   const [levelFilter, setLevelFilter] = useState<"todos" | LogLevel>("todos");
-  const [agentFilter, setAgentFilter] = useState<string>("todos");
+  const [keyFilter, setKeyFilter] = useState<string>("todos");
   const [expandedId, setExpandedId] = useState<string | null>(null);
 
   const filteredLogs = useMemo(() => {
     const q = query.trim().toLowerCase();
     return logs.filter((entry) => {
       if (levelFilter !== "todos" && entry.level !== levelFilter) return false;
-      if (agentFilter !== "todos") {
-        if (agentFilter === "sistema" && entry.agentId !== null) return false;
-        if (agentFilter !== "sistema" && String(entry.agentId) !== agentFilter) return false;
+      if (keyFilter !== "todos") {
+        if (keyFilter === "sistema" && entry.keyId !== null) return false;
+        if (keyFilter !== "sistema" && String(entry.keyId) !== keyFilter) return false;
       }
       if (q) {
         const hay = `${entry.actionSummary} ${entry.detail} ${entry.phase} ${entry.source}`.toLowerCase();
@@ -69,7 +74,7 @@ export function AuditLogTable({ logs, instruction, onClearLogs, compact = false 
       }
       return true;
     });
-  }, [logs, query, levelFilter, agentFilter]);
+  }, [logs, query, levelFilter, keyFilter]);
 
   const displayedLogs = compact ? filteredLogs.slice(0, 60) : filteredLogs;
 
@@ -96,21 +101,21 @@ export function AuditLogTable({ logs, instruction, onClearLogs, compact = false 
           </div>
 
           <select
-            value={agentFilter}
-            onChange={(e) => setAgentFilter(e.target.value)}
-            aria-label="Filtrar por agente"
+            value={keyFilter}
+            onChange={(e) => setKeyFilter(e.target.value)}
+            aria-label="Filtrar por clave"
             className="px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md text-slate-700 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
           >
-            <option value="todos">Todos los agentes</option>
-            <option value="1">Agente 1 · Visión</option>
-            <option value="2">Agente 2 · Planificación</option>
-            <option value="3">Agente 3 · Seguridad</option>
-            <option value="4">Agente 4 · Ejecución</option>
-            <option value="5">Agente 5 · Auditoría</option>
+            <option value="todos">Todas las claves</option>
+            <option value="1">Clave 1</option>
+            <option value="2">Clave 2</option>
+            <option value="3">Clave 3</option>
+            <option value="4">Clave 4</option>
+            <option value="5">Clave 5</option>
             <option value="sistema">Sistema / Escape</option>
           </select>
 
-          <div className="flex items-center gap-0.5 p-0.5 bg-slate-100 rounded-md">
+          <div className="flex items-center gap-0.5 p-0.5 bg-slate-100 rounded-md overflow-x-auto">
             {LEVEL_OPTIONS.map((opt) => (
               <button
                 key={opt.id}
@@ -190,9 +195,11 @@ export function AuditLogTable({ logs, instruction, onClearLogs, compact = false 
                       className={`cursor-pointer transition-colors ${
                         entry.level === "escape"
                           ? "bg-red-50/70 hover:bg-red-50"
-                          : entry.level === "error"
-                            ? "bg-red-50/40 hover:bg-red-50/60"
-                            : "hover:bg-slate-50"
+                          : entry.level === "rotation"
+                            ? "bg-amber-50/50 hover:bg-amber-50/70"
+                            : entry.level === "error"
+                              ? "bg-red-50/40 hover:bg-red-50/60"
+                              : "hover:bg-slate-50"
                       }`}
                     >
                       <td className="py-2 pl-4 pr-1 text-slate-400">

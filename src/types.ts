@@ -4,27 +4,34 @@ export type PermissionState = "prompt" | "granted" | "denied" | "unsupported";
 
 export type RunStatus = "idle" | "running" | "halted_escape" | "completed" | "error" | "paused";
 
-export type AgentRunState = "idle" | "working" | "done" | "blocked" | "stopped" | "error";
+export type KeyMode = "dedicated" | "shared_fallback" | "missing";
 
-export type LogLevel = "info" | "action" | "security" | "escape" | "error" | "system";
+export type KeyHealth = "ready" | "active" | "cooldown" | "invalid" | "missing";
 
-export interface AgentSlotStatus {
+export type LogLevel = "info" | "action" | "security" | "rotation" | "escape" | "error" | "system";
+
+export interface KeySlotStatus {
   id: number;
   envVar: string;
-  name: string;
-  role: string;
-  description: string;
-  model: string;
-  keyMode: "dedicated" | "shared_fallback" | "missing";
-  ready: boolean;
+  label: string;
+  keyMode: KeyMode;
+  health: KeyHealth;
+  totalCalls: number;
+  successCount: number;
+  failureCount: number;
+  lastError: string | null;
+  lastLatencyMs: number | null;
+  cooldownUntil: number | null;
+  lastUsedAt: number | null;
 }
 
-export interface AgentRuntimeState extends AgentSlotStatus {
-  state: AgentRunState;
-  lastSummary: string;
-  lastLatencyMs: number | null;
-  lastData: unknown;
-  cyclesCompleted: number;
+export interface KeyPoolSnapshot {
+  model: string;
+  activeKeyId: number;
+  totalRotations: number;
+  configuredCount: number;
+  dedicatedCount: number;
+  slots: KeySlotStatus[];
 }
 
 export interface LogEntry {
@@ -32,7 +39,7 @@ export interface LogEntry {
   timestamp: string;
   epochMs: number;
   step: number;
-  agentId: number | null;
+  keyId: number | null;
   source: string;
   level: LogLevel;
   phase: string;

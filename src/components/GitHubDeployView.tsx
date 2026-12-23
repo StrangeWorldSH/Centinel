@@ -32,7 +32,7 @@ export function GitHubDeployView() {
       <section className="bg-white border border-slate-200 rounded-lg p-6">
         <h2 className="text-lg font-semibold text-slate-900">Despliegue y ejecución desde GitHub</h2>
         <p className="text-sm text-slate-600 mt-1.5 leading-relaxed">
-          El proyecto incluye el flujo de compilación para GitHub Pages (<code className="font-mono text-xs">.github/workflows/pages.yml</code>) y un servidor Express listo para ejecutar los cinco agentes Gemini con variables de entorno seguras, sin exponer claves en el navegador.
+          El proyecto incluye el flujo de compilación para GitHub Pages (<code className="font-mono text-xs">.github/workflows/pages.yml</code>) y un servidor Express que usa una sola llamada a Gemini por fotograma con rotación automática entre cinco claves de respaldo, sin exponerlas en el navegador.
         </p>
 
         <div className="mt-6 grid grid-cols-1 md:grid-cols-2 gap-6">
@@ -43,9 +43,9 @@ export function GitHubDeployView() {
             </p>
           </div>
           <div className="space-y-2">
-            <h3 className="text-sm font-semibold text-slate-900">02. Servidor completo (5 claves Gemini)</h3>
+            <h3 className="text-sm font-semibold text-slate-900">02. Servidor completo (rotación de 5 claves)</h3>
             <p className="text-xs text-slate-600 leading-relaxed">
-              Para activar las llamadas en vivo a las cinco claves independientes de Gemini, ejecuta <code className="font-mono text-xs">npm start</code> en tu equipo, VPS o Cloud Run definiendo las variables de entorno del servidor (o GitHub Secrets).
+              Para activar las llamadas en vivo con failover automático (<code className="font-mono text-xs">Clave 1 → 2 → 3 → 4 → 5</code>), ejecuta <code className="font-mono text-xs">npm start</code> en tu equipo, VPS o Cloud Run definiendo las variables de entorno del servidor (o GitHub Secrets).
             </p>
           </div>
         </div>
@@ -54,10 +54,10 @@ export function GitHubDeployView() {
       <section className="bg-white border border-slate-200 rounded-lg p-6 space-y-5">
         <div className="flex items-center gap-2">
           <Lock className="w-4 h-4 text-slate-700" />
-          <h3 className="text-sm font-semibold text-slate-900">Variables de entorno para las cinco claves</h3>
+          <h3 className="text-sm font-semibold text-slate-900">Variables de entorno en orden de rotación</h3>
         </div>
         <p className="text-xs text-slate-600 leading-relaxed">
-          Copia <code className="font-mono text-xs">.env.example</code> a <code className="font-mono text-xs">.env</code> en tu servidor o agrégalas en los secretos del entorno de despliegue. Si solo configuras <code className="font-mono text-xs">GEMINI_API_KEY</code>, los cinco agentes la usarán como respaldo automático.
+          Copia <code className="font-mono text-xs">.env.example</code> a <code className="font-mono text-xs">.env</code> en tu servidor. Centinela siempre usa la clave activa para hacer todo en una sola llamada y, si falla por cuota, límite o error, rota al instante a la siguiente disponible.
         </p>
 
         <div className="relative">
@@ -99,7 +99,7 @@ export function GitHubDeployView() {
           <div>
             <h3 className="text-sm font-semibold text-slate-900">Límite técnico del navegador sobre el sistema operativo</h3>
             <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
-              Los navegadores web modernos permiten capturar cualquier pantalla o ventana mediante <code className="font-mono text-xs">getDisplayMedia</code> tras permiso explícito del usuario, pero bloquean por seguridad que una página web mueva directamente el ratón o pulse teclas fuera de la pestaña. En Centinela, los cinco agentes ejecutan acciones reales de forma autónoma sobre el <strong>Entorno vivo</strong> de la aplicación y, al compartir una pantalla externa, analizan cada fotograma y generan los comandos exactos con coordenadas normalizadas para que puedas auditarlos o conectarlos a un puente local de escritorio.
+              Los navegadores web modernos permiten capturar cualquier pantalla o ventana mediante <code className="font-mono text-xs">getDisplayMedia</code> tras permiso explícito del usuario, pero bloquean por seguridad que una página web mueva directamente el ratón o pulse teclas fuera de la pestaña. En Centinela, la clave activa ejecuta acciones reales de forma autónoma sobre el <strong>Entorno vivo</strong> de la aplicación y, al compartir una pantalla externa, analiza cada fotograma y genera los comandos exactos con coordenadas normalizadas para auditarlos o conectarlos a un puente local de escritorio.
             </p>
           </div>
           <ExternalLink className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />

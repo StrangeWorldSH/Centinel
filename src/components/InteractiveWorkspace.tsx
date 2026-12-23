@@ -79,7 +79,7 @@ export function InteractiveWorkspace({
         <div>
           <h3 className="text-sm font-semibold text-slate-900">Tablero operativo de tareas</h3>
           <p className="text-xs text-slate-500">
-            Superficie real controlada por los cinco agentes · {state.tasks.length} registros
+            Superficie real controlada con rotación automática de claves · {state.tasks.length} registros
           </p>
         </div>
         <div className="flex items-center gap-1 p-0.5 bg-slate-200/70 rounded-md">

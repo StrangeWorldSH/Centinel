@@ -286,11 +286,11 @@ export function downloadLogsAsJson(logs: LogEntry[], instruction: string): void 
 }
 
 export function downloadLogsAsCsv(logs: LogEntry[]): void {
-  const headers = ["Hora", "Paso", "Agente", "Origen", "Nivel", "Fase", "Accion", "X", "Y", "Latencia_ms", "Detalle"];
+  const headers = ["Hora", "Paso", "Clave", "Origen", "Nivel", "Fase", "Accion", "X", "Y", "Latencia_ms", "Detalle"];
   const rows = logs.map((entry) => [
     entry.timestamp,
     String(entry.step),
-    entry.agentId ? `Agente ${entry.agentId}` : "Sistema",
+    entry.keyId ? `Clave ${entry.keyId}` : "Sistema",
     entry.source,
     entry.level,
     entry.phase,

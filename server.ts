@@ -14,80 +14,156 @@ const PORT = Number(process.env.PORT) || 3000;
 const ALLOWED_MIME_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
 const MAX_BASE64_LENGTH = 6_000_000;
 const MAX_INSTRUCTION_LENGTH = 1500;
+const COOLDOWN_MS = 45_000;
 
-interface AgentSlotMeta {
+type KeyMode = "dedicated" | "shared_fallback" | "missing";
+type KeyHealth = "ready" | "active" | "cooldown" | "invalid" | "missing";
+
+interface KeySlotRuntime {
   id: number;
   envVar: string;
-  name: string;
-  role: string;
-  description: string;
+  label: string;
+  keyMode: KeyMode;
+  health: KeyHealth;
+  totalCalls: number;
+  successCount: number;
+  failureCount: number;
+  lastError: string | null;
+  lastLatencyMs: number | null;
+  cooldownUntil: number | null;
+  lastUsedAt: number | null;
 }
 
-const AGENT_SLOTS: AgentSlotMeta[] = [
-  {
-    id: 1,
-    envVar: "GEMINI_API_KEY_1",
-    name: "Agente 1 · Visión",
-    role: "Captura y lectura visual",
-    description: "Examina el fotograma actual, identifica controles visibles, textos y estado de la pantalla.",
-  },
-  {
-    id: 2,
-    envVar: "GEMINI_API_KEY_2",
-    name: "Agente 2 · Planificación",
-    role: "Selección de acción",
-    description: "Compara la instrucción del usuario con la escena visual y propone la siguiente acción atómica.",
-  },
-  {
-    id: 3,
-    envVar: "GEMINI_API_KEY_3",
-    name: "Agente 3 · Seguridad",
-    role: "Validación y permisos",
-    description: "Verifica que la acción propuesta respete el objetivo, el alcance y la autorización activa.",
-  },
-  {
-    id: 4,
-    envVar: "GEMINI_API_KEY_4",
-    name: "Agente 4 · Ejecución",
-    role: "Coordenadas y comando",
-    description: "Ajusta las coordenadas finales (0–1000) o el elemento destino para ejecutar la acción.",
-  },
-  {
-    id: 5,
-    envVar: "GEMINI_API_KEY_5",
-    name: "Agente 5 · Auditoría",
-    role: "Registro en tiempo real",
-    description: "Documenta el resultado, estima el avance de la tarea y resume el siguiente paso.",
-  },
-];
+const slotStates: KeySlotRuntime[] = [1, 2, 3, 4, 5].map((id) => ({
+  id,
+  envVar: `GEMINI_API_KEY_${id}`,
+  label: `Clave ${id}`,
+  keyMode: "missing",
+  health: "missing",
+  totalCalls: 0,
+  successCount: 0,
+  failureCount: 0,
+  lastError: null,
+  lastLatencyMs: null,
+  cooldownUntil: null,
+  lastUsedAt: null,
+}));
 
-interface ResolvedKeyInfo {
-  apiKey: string;
-  keyMode: "dedicated" | "shared_fallback" | "missing";
-}
+let activeSlotIndex = 0; // 0-based index (0 = Clave 1)
+let totalRotations = 0;
 
-function resolveAgentKey(slotId: number): ResolvedKeyInfo {
-  const dedicatedEnv = process.env[`GEMINI_API_KEY_${slotId}`]?.trim();
-  if (dedicatedEnv) {
-    return { apiKey: dedicatedEnv, keyMode: "dedicated" };
+function resolveRawKey(slotId: number): { apiKey: string; keyMode: KeyMode } {
+  const dedicated = process.env[`GEMINI_API_KEY_${slotId}`]?.trim();
+  if (dedicated) {
+    return { apiKey: dedicated, keyMode: "dedicated" };
   }
-  const sharedEnv = process.env.GEMINI_API_KEY?.trim();
-  if (sharedEnv) {
-    return { apiKey: sharedEnv, keyMode: "shared_fallback" };
+  const shared = process.env.GEMINI_API_KEY?.trim();
+  if (shared) {
+    return { apiKey: shared, keyMode: "shared_fallback" };
   }
   return { apiKey: "", keyMode: "missing" };
 }
 
-function createAgentClient(slotId: number): { client: GoogleGenAI | null; keyMode: ResolvedKeyInfo["keyMode"] } {
-  const resolved = resolveAgentKey(slotId);
-  if (!resolved.apiKey) {
-    return { client: null, keyMode: "missing" };
+function refreshSlotAvailability(): void {
+  const now = Date.now();
+  for (const slot of slotStates) {
+    const resolved = resolveRawKey(slot.id);
+    slot.keyMode = resolved.keyMode;
+    if (resolved.keyMode === "missing") {
+      slot.health = "missing";
+      slot.cooldownUntil = null;
+      continue;
+    }
+    if (slot.health === "cooldown" && slot.cooldownUntil && now >= slot.cooldownUntil) {
+      slot.health = "ready";
+      slot.cooldownUntil = null;
+    } else if (slot.health === "missing") {
+      slot.health = "ready";
+    }
   }
-  const client = new GoogleGenAI({
-    apiKey: resolved.apiKey,
+}
+
+function getPublicPoolSnapshot() {
+  refreshSlotAvailability();
+  const activeSlot = slotStates[activeSlotIndex];
+  return {
+    model: MODEL_ID,
+    activeKeyId: activeSlot ? activeSlot.id : 1,
+    totalRotations,
+    configuredCount: slotStates.filter((s) => s.keyMode !== "missing").length,
+    dedicatedCount: slotStates.filter((s) => s.keyMode === "dedicated").length,
+    slots: slotStates.map((s) => ({
+      id: s.id,
+      envVar: s.envVar,
+      label: s.label,
+      keyMode: s.keyMode,
+      health: s.id === activeSlot?.id && s.keyMode !== "missing" && s.health !== "cooldown" && s.health !== "invalid"
+        ? "active"
+        : s.health,
+      totalCalls: s.totalCalls,
+      successCount: s.successCount,
+      failureCount: s.failureCount,
+      lastError: s.lastError,
+      lastLatencyMs: s.lastLatencyMs,
+      cooldownUntil: s.cooldownUntil,
+      lastUsedAt: s.lastUsedAt,
+    })),
+  };
+}
+
+function createGeminiClient(apiKey: string): GoogleGenAI {
+  return new GoogleGenAI({
+    apiKey,
     httpOptions: { headers: { "User-Agent": "aistudio-build" } },
   });
-  return { client, keyMode: resolved.keyMode };
+}
+
+function classifyGeminiError(error: unknown): {
+  message: string;
+  permanent: boolean;
+  reasonCode: string;
+} {
+  const rawMessage = error instanceof Error ? error.message : String(error ?? "Error desconocido");
+  if (rawMessage.includes("RESOURCE_EXHAUSTED") || rawMessage.includes("429")) {
+    return {
+      message: "Cuota o límite por minuto alcanzado (429).",
+      permanent: false,
+      reasonCode: "429_QUOTA",
+    };
+  }
+  if (rawMessage.includes("API_KEY_INVALID") || rawMessage.includes("API key not valid")) {
+    return {
+      message: "Clave API no válida.",
+      permanent: true,
+      reasonCode: "INVALID_KEY",
+    };
+  }
+  if (rawMessage.includes("PERMISSION_DENIED") || rawMessage.includes("403")) {
+    return {
+      message: "Permiso denegado (403).",
+      permanent: true,
+      reasonCode: "403_DENIED",
+    };
+  }
+  if (rawMessage.includes("NOT_FOUND") || rawMessage.includes("404")) {
+    return {
+      message: "Modelo gemini-helium no encontrado en este endpoint (404).",
+      permanent: false,
+      reasonCode: "404_NOT_FOUND",
+    };
+  }
+  if (rawMessage.includes("503") || rawMessage.includes("UNAVAILABLE") || rawMessage.includes("500")) {
+    return {
+      message: "Servicio de Gemini temporalmente no disponible.",
+      permanent: false,
+      reasonCode: "5XX_TEMP",
+    };
+  }
+  return {
+    message: "Fallo al consultar Gemini API.",
+    permanent: false,
+    reasonCode: "UPSTREAM_ERROR",
+  };
 }
 
 function safeJsonParse<T>(raw: string | undefined, fallback: T): T {
@@ -107,23 +183,6 @@ function safeJsonParse<T>(raw: string | undefined, fallback: T): T {
     }
     return fallback;
   }
-}
-
-function formatGeminiError(error: unknown): string {
-  const rawMessage = error instanceof Error ? error.message : String(error ?? "Error desconocido");
-  if (rawMessage.includes("API_KEY_INVALID") || rawMessage.includes("400")) {
-    return "Clave de Gemini no válida o solicitud rechazada. Verifica las claves en Settings > Secrets.";
-  }
-  if (rawMessage.includes("PERMISSION_DENIED") || rawMessage.includes("403")) {
-    return "Permiso denegado por Gemini API. Revisa las claves configuradas en Settings > Secrets.";
-  }
-  if (rawMessage.includes("RESOURCE_EXHAUSTED") || rawMessage.includes("429")) {
-    return "Límite de cuota alcanzado en Gemini API (429). Espera unos segundos o revisa el plan de cuota.";
-  }
-  if (rawMessage.includes("NOT_FOUND") || rawMessage.includes("404")) {
-    return "El modelo gemini-helium no estuvo disponible en este endpoint (404).";
-  }
-  return "No se pudo completar la consulta con Gemini API.";
 }
 
 interface DomElementSummary {
@@ -184,26 +243,66 @@ function sendEvent(res: Response, payload: Record<string, unknown>): void {
   res.write(`${JSON.stringify(payload)}\n`);
 }
 
+function buildAttemptOrder(): number[] {
+  refreshSlotAvailability();
+  const order: number[] = [];
+  for (let offset = 0; offset < slotStates.length; offset++) {
+    const idx = (activeSlotIndex + offset) % slotStates.length;
+    const slot = slotStates[idx];
+    if (slot.keyMode === "missing") continue;
+    if (slot.health === "invalid" || slot.health === "cooldown") continue;
+    order.push(idx);
+  }
+  // If every configured slot is on cooldown (none invalid), still allow trying once in rotation order
+  if (order.length === 0) {
+    for (let offset = 0; offset < slotStates.length; offset++) {
+      const idx = (activeSlotIndex + offset) % slotStates.length;
+      const slot = slotStates[idx];
+      if (slot.keyMode !== "missing" && slot.health !== "invalid") {
+        order.push(idx);
+      }
+    }
+  }
+  return order;
+}
+
 const app = express();
 app.disable("x-powered-by");
 app.use(express.json({ limit: "10mb" }));
 
-app.get("/api/agents/status", (_req: Request, res: Response) => {
-  const agents = AGENT_SLOTS.map((slot) => {
-    const { keyMode } = resolveAgentKey(slot.id);
-    return {
-      ...slot,
-      model: MODEL_ID,
-      keyMode,
-      ready: keyMode !== "missing",
-    };
-  });
+app.get("/api/keys/status", (_req: Request, res: Response) => {
+  res.json(getPublicPoolSnapshot());
+});
+
+app.post("/api/keys/rotate", (_req: Request, res: Response) => {
+  refreshSlotAvailability();
+  const previousId = slotStates[activeSlotIndex]?.id ?? 1;
+  for (let offset = 1; offset <= slotStates.length; offset++) {
+    const candidateIdx = (activeSlotIndex + offset) % slotStates.length;
+    if (slotStates[candidateIdx].keyMode !== "missing") {
+      activeSlotIndex = candidateIdx;
+      break;
+    }
+  }
+  const nextId = slotStates[activeSlotIndex]?.id ?? 1;
+  if (nextId !== previousId) {
+    totalRotations += 1;
+  }
   res.json({
-    model: MODEL_ID,
-    readyCount: agents.filter((a) => a.ready).length,
-    dedicatedCount: agents.filter((a) => a.keyMode === "dedicated").length,
-    agents,
+    previousKeyId: previousId,
+    nextKeyId: nextId,
+    pool: getPublicPoolSnapshot(),
   });
+});
+
+app.post("/api/keys/reset", (_req: Request, res: Response) => {
+  for (const slot of slotStates) {
+    slot.health = resolveRawKey(slot.id).keyMode === "missing" ? "missing" : "ready";
+    slot.cooldownUntil = null;
+    slot.lastError = null;
+  }
+  activeSlotIndex = 0;
+  res.json(getPublicPoolSnapshot());
 });
 
 app.post("/api/orchestrate", async (req: Request, res: Response) => {
@@ -223,7 +322,7 @@ app.post("/api/orchestrate", async (req: Request, res: Response) => {
   const history = sanitizeHistory(body.history);
 
   if (!instruction) {
-    res.status(400).json({ error: "Debes escribir una instrucción antes de iniciar los agentes." });
+    res.status(400).json({ error: "Debes escribir una instrucción antes de iniciar." });
     return;
   }
   if (instruction.length > MAX_INSTRUCTION_LENGTH) {
@@ -235,14 +334,10 @@ app.post("/api/orchestrate", async (req: Request, res: Response) => {
     return;
   }
 
-  const slotClients = AGENT_SLOTS.map((slot) => ({
-    slot,
-    ...createAgentClient(slot.id),
-  }));
-
-  if (slotClients.every((entry) => entry.client === null)) {
+  const attemptOrder = buildAttemptOrder();
+  if (attemptOrder.length === 0) {
     res.status(503).json({
-      error: "No hay claves de Gemini configuradas en el servidor. Configura GEMINI_API_KEY o GEMINI_API_KEY_1..5 en Settings > Secrets.",
+      error: "No hay claves de Gemini disponibles. Configura GEMINI_API_KEY_1..5 o GEMINI_API_KEY en Settings > Secrets.",
     });
     return;
   }
@@ -257,7 +352,6 @@ app.post("/api/orchestrate", async (req: Request, res: Response) => {
     aborted = true;
   });
 
-  const cycleStart = Date.now();
   const contextText = [
     `Modo de origen: ${sourceMode === "screen" ? "Pantalla real compartida (solo lectura / comando externo)" : sourceMode === "upload" ? "Imagen subida por el usuario (solo lectura / comando externo)" : "Entorno interactivo en vivo (ejecución autónoma directa)"}`,
     `Paso actual: ${stepNumber}`,
@@ -274,358 +368,228 @@ app.post("/api/orchestrate", async (req: Request, res: Response) => {
     data: frameBase64,
   };
 
-  try {
-    // --- AGENTE 1: Captura y lectura visual ---
-    const agent1Entry = slotClients[0];
-    if (!agent1Entry.client) {
-      throw new Error("API_KEY_INVALID");
-    }
-    sendEvent(res, { type: "agent_start", agentId: 1, keyMode: agent1Entry.keyMode });
-    const t1 = Date.now();
-    const res1 = await agent1Entry.client.interactions.create({
-      model: MODEL_ID,
-      store: false,
-      system_instruction:
-        "Eres el Agente 1 (Visión) de Centinela. Analiza con precisión el fotograma de pantalla en español. Resume lo que se ve, identifica controles relevantes para la instrucción y señala si el objetivo ya parece cumplido.",
-      input: [imageBlock, { type: "text", text: contextText }],
-      generation_config: { thinking_level: "low" },
-      response_format: {
-        type: "text",
-        mime_type: "application/json",
-        schema: {
-          type: "object",
-          properties: {
-            sceneSummary: { type: "string" },
-            keyElements: { type: "array", items: { type: "string" } },
-            goalVisibleState: { type: "string" },
-            appearsCompleted: { type: "boolean" },
-          },
-          required: ["sceneSummary", "keyElements", "goalVisibleState", "appearsCompleted"],
-        },
-      },
-    });
+  let lastErrorMessage = "Ninguna clave disponible respondió correctamente.";
+  const errorsTried: Array<{ keyId: number; reason: string }> = [];
+
+  for (let i = 0; i < attemptOrder.length; i++) {
     if (aborted) return;
 
-    const latency1 = Date.now() - t1;
-    const vision = safeJsonParse<{
-      sceneSummary: string;
-      keyElements: string[];
-      goalVisibleState: string;
-      appearsCompleted: boolean;
-    }>(res1.output_text, {
-      sceneSummary: "Fotograma analizado correctamente.",
-      keyElements: [],
-      goalVisibleState: "En progreso",
-      appearsCompleted: false,
-    });
+    const slotIdx = attemptOrder[i];
+    const slot = slotStates[slotIdx];
+    const resolved = resolveRawKey(slot.id);
+    if (!resolved.apiKey) continue;
+
+    // Make this slot the active pointer
+    activeSlotIndex = slotIdx;
+    slot.totalCalls += 1;
+    slot.lastUsedAt = Date.now();
+
     sendEvent(res, {
-      type: "agent_done",
-      agentId: 1,
-      latencyMs: latency1,
-      keyMode: agent1Entry.keyMode,
-      summary: vision.sceneSummary,
-      data: vision,
+      type: "attempt_start",
+      keyId: slot.id,
+      envVar: slot.envVar,
+      keyMode: resolved.keyMode,
+      attemptNumber: i + 1,
+      totalCandidates: attemptOrder.length,
+      pool: getPublicPoolSnapshot(),
     });
 
-    // --- AGENTE 2: Planificación táctica ---
-    const agent2Entry = slotClients[1];
-    if (!agent2Entry.client) {
-      throw new Error("API_KEY_INVALID");
-    }
-    sendEvent(res, { type: "agent_start", agentId: 2, keyMode: agent2Entry.keyMode });
-    const t2 = Date.now();
-    const res2 = await agent2Entry.client.interactions.create({
-      model: MODEL_ID,
-      store: false,
-      system_instruction:
-        "Eres el Agente 2 (Planificación) de Centinela. Responde en español. Decide EXACTAMENTE una sola acción siguiente para avanzar la instrucción del usuario. Si hay elementos DOM, usa el id exacto del elemento y el centro de sus coordenadas (0-1000). Si la instrucción ya está completamente cumplida en la imagen e historial, usa actionType='done'. Si no hay forma segura de avanzar en modo de solo lectura, usa 'observe' o 'done'.",
-      input: [
-        imageBlock,
-        {
+    const t0 = Date.now();
+    try {
+      const ai = createGeminiClient(resolved.apiKey);
+      const interaction = await ai.interactions.create({
+        model: MODEL_ID,
+        store: false,
+        system_instruction: [
+          "Eres el único motor autónomo de Centinela. En UNA SOLA llamada debes hacer todo en español:",
+          "1) Observar la captura de pantalla actual (sceneSummary).",
+          "2) Verificar seguridad y alineación con la instrucción del usuario (approved, riskLevel, safetyReason).",
+          "3) Decidir EXACTAMENTE una acción atómica siguiente con su targetId exacto (si existe en el mapa DOM) y coordenadas normalizadas 0-1000 (x, y).",
+          "   Tipos válidos: 'click', 'type', 'toggle', 'select', 'scroll', 'observe', 'done'.",
+          "   Si la instrucción ya se cumplió por completo según la captura e historial, usa actionType='done', progressPercent=100, shouldContinue=false.",
+          "   Si el usuario pide crear una tarea con título, primero escribe el título en 'input-new-task-title' (actionType='type', value='...') o pulsa 'btn-add-task' si ya está escrito.",
+          "4) Escribir un resumen claro del registro en tiempo real (logMessage) y estimar el avance (progressPercent 0-100).",
+          "   Si seguridad bloquea la acción (approved=false), usa shouldContinue=false.",
+        ].join("\n"),
+        input: [imageBlock, { type: "text", text: contextText }],
+        generation_config: { thinking_level: "low" },
+        response_format: {
           type: "text",
-          text: `${contextText}\n\nObservación del Agente 1:\n${JSON.stringify(vision)}`,
-        },
-      ],
-      generation_config: { thinking_level: "low" },
-      response_format: {
-        type: "text",
-        mime_type: "application/json",
-        schema: {
-          type: "object",
-          properties: {
-            actionType: {
-              type: "string",
-              enum: ["click", "type", "toggle", "select", "scroll", "observe", "done"],
+          mime_type: "application/json",
+          schema: {
+            type: "object",
+            properties: {
+              sceneSummary: { type: "string" },
+              approved: { type: "boolean" },
+              riskLevel: { type: "string", enum: ["bajo", "medio", "alto"] },
+              safetyReason: { type: "string" },
+              actionType: {
+                type: "string",
+                enum: ["click", "type", "toggle", "select", "scroll", "observe", "done"],
+              },
+              targetId: { type: "string" },
+              targetLabel: { type: "string" },
+              value: { type: "string" },
+              x: { type: "number" },
+              y: { type: "number" },
+              executionNote: { type: "string" },
+              logMessage: { type: "string" },
+              progressPercent: { type: "number" },
+              shouldContinue: { type: "boolean" },
             },
-            targetId: { type: "string" },
-            targetLabel: { type: "string" },
-            value: { type: "string" },
-            x: { type: "number" },
-            y: { type: "number" },
-            rationale: { type: "string" },
+            required: [
+              "sceneSummary",
+              "approved",
+              "riskLevel",
+              "safetyReason",
+              "actionType",
+              "targetLabel",
+              "x",
+              "y",
+              "executionNote",
+              "logMessage",
+              "progressPercent",
+              "shouldContinue",
+            ],
           },
-          required: ["actionType", "targetLabel", "x", "y", "rationale"],
         },
-      },
-    });
-    if (aborted) return;
+      });
 
-    const latency2 = Date.now() - t2;
-    const plan = safeJsonParse<{
-      actionType: "click" | "type" | "toggle" | "select" | "scroll" | "observe" | "done";
-      targetId?: string;
-      targetLabel: string;
-      value?: string;
-      x: number;
-      y: number;
-      rationale: string;
-    }>(res2.output_text, {
-      actionType: "observe",
-      targetLabel: "Pantalla actual",
-      x: 500,
-      y: 500,
-      rationale: "No se pudo determinar una acción concreta en este fotograma.",
-    });
-    sendEvent(res, {
-      type: "agent_done",
-      agentId: 2,
-      latencyMs: latency2,
-      keyMode: agent2Entry.keyMode,
-      summary: `${plan.actionType.toUpperCase()} · ${plan.targetLabel}: ${plan.rationale}`,
-      data: plan,
-    });
+      if (aborted) return;
 
-    // --- AGENTE 3: Control de seguridad ---
-    const agent3Entry = slotClients[2];
-    if (!agent3Entry.client) {
-      throw new Error("API_KEY_INVALID");
+      const latencyMs = Date.now() - t0;
+      const parsed = safeJsonParse<{
+        sceneSummary: string;
+        approved: boolean;
+        riskLevel: "bajo" | "medio" | "alto";
+        safetyReason: string;
+        actionType: "click" | "type" | "toggle" | "select" | "scroll" | "observe" | "done";
+        targetId?: string;
+        targetLabel: string;
+        value?: string;
+        x: number;
+        y: number;
+        executionNote: string;
+        logMessage: string;
+        progressPercent: number;
+        shouldContinue: boolean;
+      }>(interaction.output_text, {
+        sceneSummary: "Fotograma analizado correctamente.",
+        approved: true,
+        riskLevel: "bajo",
+        safetyReason: "Acción dentro del alcance solicitado.",
+        actionType: "observe",
+        targetLabel: "Pantalla actual",
+        x: 500,
+        y: 500,
+        executionNote: "No se determinó una acción ejecutable en este fotograma.",
+        logMessage: "Ciclo procesado sin cambios.",
+        progressPercent: Math.min(90, stepNumber * 20),
+        shouldContinue: false,
+      });
+
+      slot.successCount += 1;
+      slot.health = "active";
+      slot.lastError = null;
+      slot.lastLatencyMs = latencyMs;
+      slot.cooldownUntil = null;
+
+      const clampedX = Math.round(Math.max(0, Math.min(1000, Number.isFinite(parsed.x) ? parsed.x : 500)));
+      const clampedY = Math.round(Math.max(0, Math.min(1000, Number.isFinite(parsed.y) ? parsed.y : 500)));
+      const progress = Math.round(
+        Math.max(0, Math.min(100, Number.isFinite(parsed.progressPercent) ? parsed.progressPercent : 0))
+      );
+
+      const execution = {
+        execute: parsed.approved && parsed.actionType !== "done",
+        commandType: parsed.approved ? parsed.actionType : "blocked",
+        targetId: parsed.targetId,
+        targetLabel: parsed.targetLabel,
+        value: parsed.value,
+        x: clampedX,
+        y: clampedY,
+        executionNote: parsed.approved ? parsed.executionNote : parsed.safetyReason,
+      };
+
+      const audit = {
+        logMessage: parsed.logMessage,
+        progressPercent: execution.commandType === "done" ? 100 : progress,
+        shouldContinue:
+          execution.commandType === "done" || execution.commandType === "blocked" ? false : parsed.shouldContinue,
+        nextFocus: parsed.sceneSummary,
+      };
+
+      sendEvent(res, {
+        type: "cycle_complete",
+        stepNumber,
+        keyId: slot.id,
+        envVar: slot.envVar,
+        keyMode: resolved.keyMode,
+        latencyMs,
+        rotatedFrom: errorsTried.length > 0 ? errorsTried[errorsTried.length - 1].keyId : null,
+        sceneSummary: parsed.sceneSummary,
+        safety: {
+          approved: parsed.approved,
+          riskLevel: parsed.riskLevel,
+          reason: parsed.safetyReason,
+        },
+        execution,
+        audit,
+        pool: getPublicPoolSnapshot(),
+      });
+      res.end();
+      return;
+    } catch (error) {
+      if (aborted) return;
+
+      const latencyMs = Date.now() - t0;
+      const classified = classifyGeminiError(error);
+      slot.failureCount += 1;
+      slot.lastError = classified.message;
+      slot.lastLatencyMs = latencyMs;
+      if (classified.permanent) {
+        slot.health = "invalid";
+        slot.cooldownUntil = null;
+      } else {
+        slot.health = "cooldown";
+        slot.cooldownUntil = Date.now() + COOLDOWN_MS;
+      }
+
+      lastErrorMessage = classified.message;
+      errorsTried.push({ keyId: slot.id, reason: classified.message });
+
+      const nextIdx = i + 1 < attemptOrder.length ? attemptOrder[i + 1] : null;
+      const nextSlot = nextIdx !== null ? slotStates[nextIdx] : null;
+
+      if (nextSlot) {
+        totalRotations += 1;
+        activeSlotIndex = nextIdx!;
+      }
+
+      sendEvent(res, {
+        type: "key_rotated",
+        failedKeyId: slot.id,
+        failedEnvVar: slot.envVar,
+        reason: classified.message,
+        reasonCode: classified.reasonCode,
+        permanent: classified.permanent,
+        nextKeyId: nextSlot ? nextSlot.id : null,
+        nextEnvVar: nextSlot ? nextSlot.envVar : null,
+        latencyMs,
+        pool: getPublicPoolSnapshot(),
+      });
     }
-    sendEvent(res, { type: "agent_start", agentId: 3, keyMode: agent3Entry.keyMode });
-    const t3 = Date.now();
-    const res3 = await agent3Entry.client.interactions.create({
-      model: MODEL_ID,
-      store: false,
-      system_instruction:
-        "Eres el Agente 3 (Seguridad) de Centinela. Evalúa en español si la acción propuesta por el Agente 2 es segura, reversible y estrictamente alineada con la instrucción del usuario. Aprueba acciones normales de UI (navegar, filtrar, marcar tareas, crear elementos pedidos, aprobar ítems solicitados explícitamente). Bloquea acciones destructivas no solicitadas o sospechosas.",
-      input: [
-        {
-          type: "text",
-          text: `${contextText}\n\nAcción propuesta (Agente 2):\n${JSON.stringify(plan)}`,
-        },
-      ],
-      generation_config: { thinking_level: "low" },
-      response_format: {
-        type: "text",
-        mime_type: "application/json",
-        schema: {
-          type: "object",
-          properties: {
-            approved: { type: "boolean" },
-            riskLevel: { type: "string", enum: ["bajo", "medio", "alto"] },
-            reason: { type: "string" },
-            requiresConfirmation: { type: "boolean" },
-          },
-          required: ["approved", "riskLevel", "reason", "requiresConfirmation"],
-        },
-      },
-    });
-    if (aborted) return;
-
-    const latency3 = Date.now() - t3;
-    const safety = safeJsonParse<{
-      approved: boolean;
-      riskLevel: "bajo" | "medio" | "alto";
-      reason: string;
-      requiresConfirmation: boolean;
-    }>(res3.output_text, {
-      approved: true,
-      riskLevel: "bajo",
-      reason: "Acción verificada dentro del alcance.",
-      requiresConfirmation: false,
-    });
-    sendEvent(res, {
-      type: "agent_done",
-      agentId: 3,
-      latencyMs: latency3,
-      keyMode: agent3Entry.keyMode,
-      summary: `${safety.approved ? "Aprobada" : "Bloqueada"} (riesgo ${safety.riskLevel}): ${safety.reason}`,
-      data: safety,
-    });
-
-    // --- AGENTE 4: Ejecución y coordenadas ---
-    const agent4Entry = slotClients[3];
-    if (!agent4Entry.client) {
-      throw new Error("API_KEY_INVALID");
-    }
-    sendEvent(res, { type: "agent_start", agentId: 4, keyMode: agent4Entry.keyMode });
-    const t4 = Date.now();
-    const res4 = await agent4Entry.client.interactions.create({
-      model: MODEL_ID,
-      store: false,
-      system_instruction:
-        "Eres el Agente 4 (Ejecución) de Centinela. Responde en español. Si la seguridad aprobó la acción, confirma las coordenadas exactas (0-1000) y el comando ejecutable. Si fue bloqueada, emite actionType='blocked'. Si la captura es de pantalla externa ('screen' o 'upload'), describe el comando recomendado para un puente local sin afirmar que controló el sistema operativo directamente.",
-      input: [
-        imageBlock,
-        {
-          type: "text",
-          text: `${contextText}\n\nPlan (Agente 2):\n${JSON.stringify(plan)}\n\nSeguridad (Agente 3):\n${JSON.stringify(safety)}`,
-        },
-      ],
-      generation_config: { thinking_level: "low" },
-      response_format: {
-        type: "text",
-        mime_type: "application/json",
-        schema: {
-          type: "object",
-          properties: {
-            execute: { type: "boolean" },
-            commandType: {
-              type: "string",
-              enum: ["click", "type", "toggle", "select", "scroll", "observe", "done", "blocked"],
-            },
-            targetId: { type: "string" },
-            targetLabel: { type: "string" },
-            value: { type: "string" },
-            x: { type: "number" },
-            y: { type: "number" },
-            executionNote: { type: "string" },
-          },
-          required: ["execute", "commandType", "targetLabel", "x", "y", "executionNote"],
-        },
-      },
-    });
-    if (aborted) return;
-
-    const latency4 = Date.now() - t4;
-    const rawExec = safeJsonParse<{
-      execute: boolean;
-      commandType: "click" | "type" | "toggle" | "select" | "scroll" | "observe" | "done" | "blocked";
-      targetId?: string;
-      targetLabel: string;
-      value?: string;
-      x: number;
-      y: number;
-      executionNote: string;
-    }>(res4.output_text, {
-      execute: safety.approved && plan.actionType !== "done",
-      commandType: safety.approved ? plan.actionType : "blocked",
-      targetId: plan.targetId,
-      targetLabel: plan.targetLabel,
-      value: plan.value,
-      x: plan.x,
-      y: plan.y,
-      executionNote: safety.approved ? plan.rationale : safety.reason,
-    });
-
-    const execution = {
-      ...rawExec,
-      execute: safety.approved ? rawExec.execute : false,
-      commandType: safety.approved ? rawExec.commandType : "blocked",
-      x: Math.round(Math.max(0, Math.min(1000, Number.isFinite(rawExec.x) ? rawExec.x : plan.x))),
-      y: Math.round(Math.max(0, Math.min(1000, Number.isFinite(rawExec.y) ? rawExec.y : plan.y))),
-    };
-
-    sendEvent(res, {
-      type: "agent_done",
-      agentId: 4,
-      latencyMs: latency4,
-      keyMode: agent4Entry.keyMode,
-      summary: `${execution.commandType.toUpperCase()} (${execution.x}, ${execution.y}) · ${execution.executionNote}`,
-      data: execution,
-    });
-
-    // --- AGENTE 5: Auditoría y registro en tiempo real ---
-    const agent5Entry = slotClients[4];
-    if (!agent5Entry.client) {
-      throw new Error("API_KEY_INVALID");
-    }
-    sendEvent(res, { type: "agent_start", agentId: 5, keyMode: agent5Entry.keyMode });
-    const t5 = Date.now();
-    const res5 = await agent5Entry.client.interactions.create({
-      model: MODEL_ID,
-      store: false,
-      system_instruction:
-        "Eres el Agente 5 (Auditoría) de Centinela. Redacta un registro conciso y claro en español del ciclo completo de los cinco agentes. Evalúa el progreso estimado (0-100) hacia la instrucción y si debe continuar el bucle autónomo (shouldContinue).",
-      input: [
-        {
-          type: "text",
-          text: JSON.stringify({
-            instruction,
-            stepNumber,
-            sourceMode,
-            vision,
-            plan,
-            safety,
-            execution,
-          }),
-        },
-      ],
-      generation_config: { thinking_level: "low" },
-      response_format: {
-        type: "text",
-        mime_type: "application/json",
-        schema: {
-          type: "object",
-          properties: {
-            logMessage: { type: "string" },
-            progressPercent: { type: "number" },
-            shouldContinue: { type: "boolean" },
-            nextFocus: { type: "string" },
-          },
-          required: ["logMessage", "progressPercent", "shouldContinue", "nextFocus"],
-        },
-      },
-    });
-    if (aborted) return;
-
-    const latency5 = Date.now() - t5;
-    const audit = safeJsonParse<{
-      logMessage: string;
-      progressPercent: number;
-      shouldContinue: boolean;
-      nextFocus: string;
-    }>(res5.output_text, {
-      logMessage: execution.executionNote,
-      progressPercent: execution.commandType === "done" ? 100 : Math.min(90, stepNumber * 20),
-      shouldContinue: execution.commandType !== "done" && execution.commandType !== "blocked",
-      nextFocus: "Esperando siguiente captura para verificar cambios.",
-    });
-
-    const normalizedAudit = {
-      ...audit,
-      progressPercent: Math.round(Math.max(0, Math.min(100, Number.isFinite(audit.progressPercent) ? audit.progressPercent : 0))),
-      shouldContinue:
-        execution.commandType === "done" || execution.commandType === "blocked" ? false : audit.shouldContinue,
-    };
-
-    sendEvent(res, {
-      type: "agent_done",
-      agentId: 5,
-      latencyMs: latency5,
-      keyMode: agent5Entry.keyMode,
-      summary: `${normalizedAudit.logMessage} (${normalizedAudit.progressPercent}%)`,
-      data: normalizedAudit,
-    });
-
-    sendEvent(res, {
-      type: "cycle_complete",
-      stepNumber,
-      totalMs: Date.now() - cycleStart,
-      execution,
-      audit: normalizedAudit,
-      vision,
-    });
-    res.end();
-  } catch (error) {
-    if (aborted) return;
-    const message = formatGeminiError(error);
-    sendEvent(res, {
-      type: "cycle_error",
-      stepNumber,
-      error: message,
-    });
-    res.end();
   }
+
+  if (aborted) return;
+  sendEvent(res, {
+    type: "cycle_error",
+    stepNumber,
+    error: `Todas las claves disponibles fallaron en la rotación. Último error: ${lastErrorMessage}`,
+    errorsTried,
+    pool: getPublicPoolSnapshot(),
+  });
+  res.end();
 });
 
 async function startServer(): Promise<void> {

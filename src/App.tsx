@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -16,15 +16,13 @@ import {
   Upload,
 } from "lucide-react";
 import type {
-  AgentRuntimeState,
-  AgentSlotStatus,
   AuditResult,
   CursorOverlayState,
   DomElementSummary,
   ExecutionCommand,
   HistoryEntry,
+  KeyPoolSnapshot,
   LogEntry,
-  LogLevel,
   PermissionState,
   RunStatus,
   SourceMode,
@@ -40,7 +38,7 @@ import {
   renderWorkspaceSnapshot,
 } from "./utils/capture";
 import { InteractiveWorkspace } from "./components/InteractiveWorkspace";
-import { AgentPipelinePanel } from "./components/AgentPipelinePanel";
+import { KeyRotationPanel } from "./components/KeyRotationPanel";
 import { AuditLogTable } from "./components/AuditLogTable";
 import { GitHubDeployView } from "./components/GitHubDeployView";
 
@@ -48,58 +46,27 @@ type NavView = "operacion" | "entorno" | "registro" | "github";
 
 const MAX_AUTONOMOUS_STEPS = 12;
 
-const DEFAULT_AGENT_SLOTS: AgentSlotStatus[] = [
-  {
-    id: 1,
-    envVar: "GEMINI_API_KEY_1",
-    name: "Agente 1 · Visión",
-    role: "Captura y lectura visual",
-    description: "Examina el fotograma actual, identifica controles visibles, textos y estado de la pantalla.",
-    model: "gemini-helium",
+const DEFAULT_POOL: KeyPoolSnapshot = {
+  model: "gemini-helium",
+  activeKeyId: 1,
+  totalRotations: 0,
+  configuredCount: 0,
+  dedicatedCount: 0,
+  slots: [1, 2, 3, 4, 5].map((id) => ({
+    id,
+    envVar: `GEMINI_API_KEY_${id}`,
+    label: `Clave ${id}`,
     keyMode: "missing",
-    ready: false,
-  },
-  {
-    id: 2,
-    envVar: "GEMINI_API_KEY_2",
-    name: "Agente 2 · Planificación",
-    role: "Selección de acción",
-    description: "Compara la instrucción del usuario con la escena visual y propone la siguiente acción atómica.",
-    model: "gemini-helium",
-    keyMode: "missing",
-    ready: false,
-  },
-  {
-    id: 3,
-    envVar: "GEMINI_API_KEY_3",
-    name: "Agente 3 · Seguridad",
-    role: "Validación y permisos",
-    description: "Verifica que la acción propuesta respete el objetivo, el alcance y la autorización activa.",
-    model: "gemini-helium",
-    keyMode: "missing",
-    ready: false,
-  },
-  {
-    id: 4,
-    envVar: "GEMINI_API_KEY_4",
-    name: "Agente 4 · Ejecución",
-    role: "Coordenadas y comando",
-    description: "Ajusta las coordenadas finales (0–1000) o el elemento destino para ejecutar la acción.",
-    model: "gemini-helium",
-    keyMode: "missing",
-    ready: false,
-  },
-  {
-    id: 5,
-    envVar: "GEMINI_API_KEY_5",
-    name: "Agente 5 · Auditoría",
-    role: "Registro en tiempo real",
-    description: "Documenta el resultado, estima el avance de la tarea y resume el siguiente paso.",
-    model: "gemini-helium",
-    keyMode: "missing",
-    ready: false,
-  },
-];
+    health: "missing",
+    totalCalls: 0,
+    successCount: 0,
+    failureCount: 0,
+    lastError: null,
+    lastLatencyMs: null,
+    cooldownUntil: null,
+    lastUsedAt: null,
+  })),
+};
 
 const INITIAL_WORKSPACE_STATE: WorkspaceState = {
   filter: "todas",
@@ -151,17 +118,6 @@ const QUICK_INSTRUCTIONS = [
   "Crea una nueva tarea llamada 'Enviar despliegue' con prioridad alta",
   "Cambia 'Validar envío #402' a estado revisado y activa archivar completadas",
 ];
-
-function createInitialAgents(slots: AgentSlotStatus[]): AgentRuntimeState[] {
-  return slots.map((slot) => ({
-    ...slot,
-    state: "idle",
-    lastSummary: "",
-    lastLatencyMs: null,
-    lastData: null,
-    cyclesCompleted: 0,
-  }));
-}
 
 function getRunStatusLabel(status: RunStatus): string {
   switch (status) {
@@ -233,8 +189,9 @@ export default function App() {
   );
   const [notificationPermission, setNotificationPermission] = useState<PermissionState>(getInitialNotificationPermission);
 
-  const [agents, setAgents] = useState<AgentRuntimeState[]>(() => createInitialAgents(DEFAULT_AGENT_SLOTS));
-  const [activeModel, setActiveModel] = useState("gemini-helium");
+  const [pool, setPool] = useState<KeyPoolSnapshot>(DEFAULT_POOL);
+  const [attemptingKeyId, setAttemptingKeyId] = useState<number | null>(null);
+  const [lastDecisionSummary, setLastDecisionSummary] = useState("");
   const [backendAvailable, setBackendAvailable] = useState<boolean | null>(null);
   const [backendMessage, setBackendMessage] = useState<string>("");
 
@@ -257,7 +214,6 @@ export default function App() {
     mode: "idle",
   });
 
-  // Refs for low-latency abort & live loop consistency
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const uploadImgRef = useRef<HTMLImageElement | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
@@ -269,27 +225,23 @@ export default function App() {
 
   const isRunningRef = useRef(false);
   const abortControllerRef = useRef<AbortController | null>(null);
-  const activeAgentIdRef = useRef<number | null>(null);
+  const attemptingKeyIdRef = useRef<number | null>(null);
   const cycleStartEpochRef = useRef<number>(0);
   const currentStepRef = useRef<number>(0);
   const historyRef = useRef<HistoryEntry[]>([]);
   const lastFrameThumbRef = useRef<string>("");
 
-  const appendLog = useCallback(
-    (entry: Omit<LogEntry, "id" | "timestamp" | "epochMs">) => {
-      const now = new Date();
-      const full: LogEntry = {
-        ...entry,
-        id: `${now.getTime()}-${Math.random().toString(36).slice(2, 7)}`,
-        timestamp: formatExactTimestamp(now),
-        epochMs: now.getTime(),
-      };
-      setLogs((prev) => [full, ...prev].slice(0, 400));
-    },
-    []
-  );
+  const appendLog = useCallback((entry: Omit<LogEntry, "id" | "timestamp" | "epochMs">) => {
+    const now = new Date();
+    const full: LogEntry = {
+      ...entry,
+      id: `${now.getTime()}-${Math.random().toString(36).slice(2, 7)}`,
+      timestamp: formatExactTimestamp(now),
+      epochMs: now.getTime(),
+    };
+    setLogs((prev) => [full, ...prev].slice(0, 400));
+  }, []);
 
-  // Sync live video stream when changing views/sourceMode
   useEffect(() => {
     if (videoRef.current && mediaStreamRef.current) {
       if (videoRef.current.srcObject !== mediaStreamRef.current) {
@@ -299,52 +251,85 @@ export default function App() {
     }
   }, [activeView, sourceMode, screenPermission]);
 
-  // Fetch non-secret agent slot readiness from Express backend
-  const fetchAgentStatus = useCallback(async () => {
-    try {
-      const res = await fetch("/api/agents/status", { method: "GET" });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = (await res.json()) as {
-        model: string;
-        readyCount: number;
-        dedicatedCount: number;
-        agents: AgentSlotStatus[];
-      };
-      setBackendAvailable(true);
-      setActiveModel(data.model || "gemini-helium");
-      setAgents((prev) =>
-        data.agents.map((slot) => {
-          const existing = prev.find((p) => p.id === slot.id);
-          return {
-            ...slot,
-            state: existing?.state ?? "idle",
-            lastSummary: existing?.lastSummary ?? "",
-            lastLatencyMs: existing?.lastLatencyMs ?? null,
-            lastData: existing?.lastData ?? null,
-            cyclesCompleted: existing?.cyclesCompleted ?? 0,
-          };
-        })
-      );
-      if (data.readyCount === 0) {
-        setBackendMessage("El servidor está activo, pero faltan claves GEMINI_API_KEY en Settings > Secrets.");
-      } else if (data.dedicatedCount < 5) {
-        setBackendMessage(
-          `${data.dedicatedCount}/5 claves dedicadas definidas; los agentes restantes usan respaldo compartido.`
-        );
-      } else {
-        setBackendMessage("Las 5 claves independientes de Gemini están listas en el servidor.");
-      }
-    } catch {
-      setBackendAvailable(false);
+  const updateBackendSummary = useCallback((snapshot: KeyPoolSnapshot) => {
+    if (snapshot.configuredCount === 0) {
+      setBackendMessage("El servidor está activo, pero faltan claves GEMINI_API_KEY en Settings > Secrets.");
+    } else if (snapshot.dedicatedCount === 0) {
       setBackendMessage(
-        "Modo estático detectado (como GitHub Pages). Inicia el servidor Express incluido para activar los 5 agentes Gemini en vivo."
+        `Clave ${snapshot.activeKeyId} activa usando respaldo compartido. Define GEMINI_API_KEY_1..5 para rotación independiente.`
+      );
+    } else {
+      setBackendMessage(
+        `Clave ${snapshot.activeKeyId} activa · ${snapshot.dedicatedCount}/5 claves independientes listas para rotación automática.`
       );
     }
   }, []);
 
+  const fetchPoolStatus = useCallback(async () => {
+    try {
+      const res = await fetch("/api/keys/status", { method: "GET" });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = (await res.json()) as KeyPoolSnapshot;
+      setBackendAvailable(true);
+      setPool(data);
+      updateBackendSummary(data);
+    } catch {
+      setBackendAvailable(false);
+      setBackendMessage(
+        "Modo estático detectado (como GitHub Pages). Inicia el servidor Express incluido para activar Gemini con rotación automática."
+      );
+    }
+  }, [updateBackendSummary]);
+
   useEffect(() => {
-    fetchAgentStatus();
-  }, [fetchAgentStatus]);
+    void fetchPoolStatus();
+  }, [fetchPoolStatus]);
+
+  const handleManualRotate = useCallback(async () => {
+    try {
+      const res = await fetch("/api/keys/rotate", { method: "POST" });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        previousKeyId: number;
+        nextKeyId: number;
+        pool: KeyPoolSnapshot;
+      };
+      setPool(data.pool);
+      updateBackendSummary(data.pool);
+      appendLog({
+        step: currentStepRef.current,
+        keyId: data.nextKeyId,
+        source: `Clave ${data.nextKeyId}`,
+        level: "rotation",
+        phase: "Rotación manual",
+        actionSummary: `Conmutó manualmente de Clave ${data.previousKeyId} a Clave ${data.nextKeyId}`,
+        detail: `Nueva clave activa: GEMINI_API_KEY_${data.nextKeyId}`,
+      });
+    } catch {
+      // Ignore in static mode
+    }
+  }, [appendLog, updateBackendSummary]);
+
+  const handleResetPool = useCallback(async () => {
+    try {
+      const res = await fetch("/api/keys/reset", { method: "POST" });
+      if (!res.ok) return;
+      const data = (await res.json()) as KeyPoolSnapshot;
+      setPool(data);
+      updateBackendSummary(data);
+      appendLog({
+        step: currentStepRef.current,
+        keyId: data.activeKeyId,
+        source: "Sistema",
+        level: "system",
+        phase: "Pool de claves",
+        actionSummary: `Rotación reiniciada a Clave ${data.activeKeyId}`,
+        detail: "Se limpiaron pausas temporales y se volvió a la primera clave disponible.",
+      });
+    } catch {
+      // Ignore in static mode
+    }
+  }, [appendLog, updateBackendSummary]);
 
   const stopScreenStream = useCallback(() => {
     if (mediaStreamRef.current) {
@@ -372,7 +357,7 @@ export default function App() {
       );
       appendLog({
         step: currentStepRef.current,
-        agentId: null,
+        keyId: null,
         source: "Sistema",
         level: "error",
         phase: "Permisos",
@@ -409,7 +394,7 @@ export default function App() {
           }
           appendLog({
             step: currentStepRef.current,
-            agentId: null,
+            keyId: null,
             source: "Sistema",
             level: "system",
             phase: "Permisos",
@@ -421,7 +406,7 @@ export default function App() {
 
       appendLog({
         step: currentStepRef.current,
-        agentId: null,
+        keyId: null,
         source: "Sistema",
         level: "system",
         phase: "Permisos",
@@ -436,7 +421,7 @@ export default function App() {
       );
       appendLog({
         step: currentStepRef.current,
-        agentId: null,
+        keyId: null,
         source: "Sistema",
         level: "security",
         phase: "Permisos",
@@ -456,12 +441,12 @@ export default function App() {
       setNotificationPermission(result === "granted" ? "granted" : result === "denied" ? "denied" : "prompt");
       appendLog({
         step: currentStepRef.current,
-        agentId: null,
+        keyId: null,
         source: "Sistema",
         level: "system",
         phase: "Permisos",
         actionSummary: `Notificaciones: ${result === "granted" ? "concedidas" : "rechazadas"}`,
-        detail: "Se usarán para avisar cuando Escape detenga una ejecución o un agente bloquee una acción.",
+        detail: "Se usarán para avisar cuando Escape detenga la ejecución o falle una clave.",
       });
     } catch {
       setNotificationPermission("denied");
@@ -478,7 +463,6 @@ export default function App() {
     }
   }, []);
 
-  // Workspace mutation helpers (used both by user & autonomously by Agent 4)
   const applyWorkspaceTaskAdd = useCallback((titleInput?: string, priorityInput?: WorkspaceTask["priority"]) => {
     setWorkspaceState((prev) => {
       const cleanTitle = (titleInput ?? prev.draftTitle).trim();
@@ -524,7 +508,7 @@ export default function App() {
   const haltWithEscape = useCallback(
     (triggerLabel: "Tecla Escape" | "Botón Detener") => {
       const wasRunning = isRunningRef.current || Boolean(abortControllerRef.current);
-      const interruptedAgent = activeAgentIdRef.current;
+      const activeKey = attemptingKeyIdRef.current ?? pool.activeKeyId;
       const elapsedMs = cycleStartEpochRef.current > 0 ? Date.now() - cycleStartEpochRef.current : 0;
 
       isRunningRef.current = false;
@@ -532,31 +516,26 @@ export default function App() {
         abortControllerRef.current.abort();
         abortControllerRef.current = null;
       }
-      activeAgentIdRef.current = null;
+      attemptingKeyIdRef.current = null;
+      setAttemptingKeyId(null);
 
       setRunStatus("halted_escape");
-      setAgents((prev) =>
-        prev.map((a) => (a.state === "working" ? { ...a, state: "stopped", lastSummary: "Interrumpido por Escape." } : a))
-      );
       setCursor((prev) => ({
         ...prev,
-        visible: prev.visible,
         clicking: false,
         mode: "halted",
         label: "Frenado (Esc)",
       }));
 
       const bannerMsg = wasRunning
-        ? `Acción frenada al instante (${triggerLabel}) en el paso #${currentStepRef.current}${
-            interruptedAgent ? ` durante el Agente ${interruptedAgent}` : ""
-          } (${elapsedMs} ms transcurridos).`
+        ? `Acción frenada al instante (${triggerLabel}) en el paso #${currentStepRef.current} usando la Clave ${activeKey} (${elapsedMs} ms transcurridos).`
         : `Freno de seguridad activado (${triggerLabel}). Ninguna acción autónoma está en curso.`;
 
       setEscapeBanner(bannerMsg);
 
       appendLog({
         step: currentStepRef.current,
-        agentId: null,
+        keyId: null,
         source: triggerLabel === "Tecla Escape" ? "Escape" : "Usuario",
         level: "escape",
         phase: "Freno de emergencia",
@@ -565,8 +544,8 @@ export default function App() {
         detail: [
           `Disparador: ${triggerLabel}`,
           `Estado previo: ${wasRunning ? "Ejecución autónoma activa" : "En espera"}`,
-          `Agente interrumpido: ${interruptedAgent ? `Agente ${interruptedAgent}` : "Ninguno en proceso"}`,
-          `Pasos completados en esta sesión: ${currentStepRef.current}`,
+          `Clave activa al frenar: Clave ${activeKey}`,
+          `Pasos completados: ${currentStepRef.current}`,
           `Instrucción congelada: ${instruction.trim() || "(vacía)"}`,
         ].join("\n"),
         frameThumb: lastFrameThumbRef.current || undefined,
@@ -576,10 +555,9 @@ export default function App() {
         notifyUser("Centinela detenido por Escape", bannerMsg);
       }
     },
-    [appendLog, instruction, notifyUser]
+    [appendLog, instruction, notifyUser, pool.activeKeyId]
   );
 
-  // Global capture-phase Escape listener
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
@@ -592,7 +570,6 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKeyDown, { capture: true });
   }, [haltWithEscape]);
 
-  // Execute approved command on the live interactive workspace
   const executeWorkspaceAction = useCallback(
     async (command: ExecutionCommand, signal: AbortSignal): Promise<string> => {
       setCursor({
@@ -604,7 +581,7 @@ export default function App() {
         mode: command.execute ? "moving" : "blocked",
       });
 
-      const moved = await sleepWithAbort(320, signal);
+      const moved = await sleepWithAbort(300, signal);
       if (!moved) return "Interrumpido antes de ejecutar.";
 
       if (!command.execute || command.commandType === "blocked" || command.commandType === "observe") {
@@ -692,14 +669,13 @@ export default function App() {
         }
       }
 
-      await sleepWithAbort(360, signal);
+      await sleepWithAbort(320, signal);
       setCursor((prev) => ({ ...prev, clicking: false, mode: "idle" }));
       return resultNote;
     },
     [applyWorkspaceTaskAdd, cycleTaskStatus]
   );
 
-  // Capture current frame depending on active sourceMode
   const captureCurrentFrame = useCallback((): {
     base64: string;
     dataUrl: string;
@@ -730,12 +706,12 @@ export default function App() {
     if (!trimmedInstruction) {
       appendLog({
         step: 0,
-        agentId: null,
+        keyId: null,
         source: "Sistema",
         level: "security",
         phase: "Validación",
         actionSummary: "Instrucción obligatoria faltante",
-        detail: "El usuario debe escribir primero una instrucción antes de iniciar a los cinco agentes.",
+        detail: "Escribe primero una instrucción antes de iniciar la ejecución autónoma.",
       });
       return;
     }
@@ -743,12 +719,12 @@ export default function App() {
     if (!autonomousConsent) {
       appendLog({
         step: 0,
-        agentId: null,
+        keyId: null,
         source: "Sistema",
         level: "security",
         phase: "Permisos",
         actionSummary: "Autorización de control pendiente",
-        detail: "Marca la casilla de autorización explícita antes de permitir el ciclo autónomo.",
+        detail: "Marca la casilla de autorización explícita antes de iniciar.",
       });
       return;
     }
@@ -776,12 +752,12 @@ export default function App() {
 
     appendLog({
       step: 0,
-      agentId: null,
+      keyId: pool.activeKeyId,
       source: "Sistema",
       level: "system",
       phase: "Inicio",
-      actionSummary: "Ciclo autónomo iniciado",
-      detail: `Instrucción: "${trimmedInstruction}" · Origen: ${sourceMode} · Pulsa Escape en cualquier momento para frenar.`,
+      actionSummary: `Ejecución iniciada con Clave ${pool.activeKeyId}`,
+      detail: `Instrucción: "${trimmedInstruction}" · Si una clave falla, rotará automáticamente a la siguiente. Pulsa Escape para frenar.`,
     });
 
     let step = 0;
@@ -798,7 +774,7 @@ export default function App() {
         isRunningRef.current = false;
         appendLog({
           step,
-          agentId: null,
+          keyId: null,
           source: "Sistema",
           level: "error",
           phase: "Captura",
@@ -816,8 +792,6 @@ export default function App() {
       setLatestThumbUrl(thumb);
 
       if (controller.signal.aborted || !isRunningRef.current) break;
-
-      setAgents((prev) => prev.map((a) => ({ ...a, state: "idle" })));
 
       let cycleExecution: ExecutionCommand | null = null;
       let cycleAudit: AuditResult | null = null;
@@ -868,78 +842,100 @@ export default function App() {
 
             const evt = JSON.parse(line) as Record<string, unknown>;
 
-            if (evt.type === "agent_start") {
-              const id = Number(evt.agentId);
-              activeAgentIdRef.current = id;
-              setAgents((prev) =>
-                prev.map((a) => (a.id === id ? { ...a, state: "working", lastSummary: "Procesando fotograma..." } : a))
-              );
-            } else if (evt.type === "agent_done") {
-              const id = Number(evt.agentId);
+            if (evt.type === "attempt_start") {
+              const id = Number(evt.keyId);
+              attemptingKeyIdRef.current = id;
+              setAttemptingKeyId(id);
+              if (evt.pool) {
+                setPool(evt.pool as KeyPoolSnapshot);
+              }
+            } else if (evt.type === "key_rotated") {
+              const failedKeyId = Number(evt.failedKeyId);
+              const nextKeyId = evt.nextKeyId != null ? Number(evt.nextKeyId) : null;
+              const reason = typeof evt.reason === "string" ? evt.reason : "Error en la clave";
               const latencyMs = typeof evt.latencyMs === "number" ? evt.latencyMs : null;
-              const summary = typeof evt.summary === "string" ? evt.summary : "";
-              const data = evt.data as Record<string, unknown> | undefined;
-              const blocked = id === 3 && data && data.approved === false;
 
-              setAgents((prev) =>
-                prev.map((a) =>
-                  a.id === id
-                    ? {
-                        ...a,
-                        state: blocked ? "blocked" : "done",
-                        lastLatencyMs: latencyMs,
-                        lastSummary: summary,
-                        lastData: data,
-                        cyclesCompleted: a.cyclesCompleted + 1,
-                      }
-                    : a
-                )
-              );
-
-              let level: LogLevel = "info";
-              if (id === 3) level = "security";
-              if (id === 4) level = "action";
-
-              const coords =
-                id === 4 && data && typeof data.x === "number" && typeof data.y === "number"
-                  ? { x: Math.round(data.x), y: Math.round(data.y) }
-                  : null;
+              if (evt.pool) {
+                const updatedPool = evt.pool as KeyPoolSnapshot;
+                setPool(updatedPool);
+                updateBackendSummary(updatedPool);
+              }
 
               appendLog({
                 step,
-                agentId: id,
-                source: `Agente ${id}`,
-                level,
-                phase:
-                  id === 1
-                    ? "Visión"
-                    : id === 2
-                      ? "Planificación"
-                      : id === 3
-                        ? "Seguridad"
-                        : id === 4
-                          ? "Ejecución"
-                          : "Auditoría",
-                actionSummary: summary,
-                coordinates: coords,
+                keyId: failedKeyId,
+                source: `Clave ${failedKeyId}`,
+                level: "rotation",
+                phase: "Rotación automática",
+                actionSummary: nextKeyId
+                  ? `Falló Clave ${failedKeyId} → cambiando a Clave ${nextKeyId}`
+                  : `Falló Clave ${failedKeyId} (sin más claves disponibles)`,
                 latencyMs,
-                detail: summary,
-                rawPayload: data,
-                frameThumb: id === 1 ? thumb : undefined,
+                detail: `${reason}${nextKeyId ? ` Reintentando el mismo fotograma con Clave ${nextKeyId}.` : ""}`,
+                rawPayload: evt,
               });
 
-              if (blocked) {
-                notifyUser("Acción bloqueada por Seguridad", summary);
+              if (nextKeyId) {
+                notifyUser(
+                  "Centinela rotó de clave",
+                  `Clave ${failedKeyId} falló (${reason}). Continuando con Clave ${nextKeyId}.`
+                );
               }
             } else if (evt.type === "cycle_complete") {
-              activeAgentIdRef.current = null;
+              const keyId = Number(evt.keyId);
+              const latencyMs = typeof evt.latencyMs === "number" ? evt.latencyMs : null;
+              const sceneSummary = typeof evt.sceneSummary === "string" ? evt.sceneSummary : "";
+              const safety = evt.safety as { approved: boolean; riskLevel: string; reason: string } | undefined;
               cycleExecution = (evt.execution as ExecutionCommand) ?? null;
               cycleAudit = (evt.audit as AuditResult) ?? null;
+              attemptingKeyIdRef.current = null;
+              setAttemptingKeyId(null);
+
+              if (evt.pool) {
+                const updatedPool = evt.pool as KeyPoolSnapshot;
+                setPool(updatedPool);
+                updateBackendSummary(updatedPool);
+              }
+
               if (cycleAudit) {
                 setProgressPercent(cycleAudit.progressPercent);
+                setLastDecisionSummary(cycleAudit.logMessage);
+              }
+
+              const blocked = safety && !safety.approved;
+              appendLog({
+                step,
+                keyId,
+                source: `Clave ${keyId}`,
+                level: blocked ? "security" : "action",
+                phase: blocked ? "Seguridad" : cycleExecution?.commandType.toUpperCase() || "Acción",
+                actionSummary: cycleAudit?.logMessage || cycleExecution?.executionNote || sceneSummary,
+                coordinates: cycleExecution ? { x: cycleExecution.x, y: cycleExecution.y } : null,
+                latencyMs,
+                detail: [
+                  `Visión: ${sceneSummary}`,
+                  safety ? `Seguridad (${safety.riskLevel}): ${safety.reason}` : "",
+                  cycleExecution
+                    ? `Comando: ${cycleExecution.commandType} → ${cycleExecution.targetLabel} (${cycleExecution.x}, ${cycleExecution.y})`
+                    : "",
+                  evt.rotatedFrom ? `Completado tras rotar desde Clave ${String(evt.rotatedFrom)}.` : "",
+                ]
+                  .filter(Boolean)
+                  .join("\n"),
+                rawPayload: { sceneSummary, safety, execution: cycleExecution, audit: cycleAudit },
+                frameThumb: thumb,
+              });
+
+              if (blocked && safety) {
+                notifyUser("Acción bloqueada por seguridad", safety.reason);
               }
             } else if (evt.type === "cycle_error") {
-              throw new Error(typeof evt.error === "string" ? evt.error : "Error en el ciclo de agentes.");
+              if (evt.pool) {
+                const updatedPool = evt.pool as KeyPoolSnapshot;
+                setPool(updatedPool);
+                updateBackendSummary(updatedPool);
+              }
+              throw new Error(typeof evt.error === "string" ? evt.error : "Error en todas las claves.");
             }
           }
         }
@@ -951,15 +947,15 @@ export default function App() {
         const msg = err instanceof Error ? err.message : "Error al comunicarse con el servidor.";
         setRunStatus("error");
         isRunningRef.current = false;
-        activeAgentIdRef.current = null;
-        setAgents((prev) => prev.map((a) => (a.state === "working" ? { ...a, state: "error" } : a)));
+        attemptingKeyIdRef.current = null;
+        setAttemptingKeyId(null);
         appendLog({
           step,
-          agentId: null,
+          keyId: null,
           source: "Sistema",
           level: "error",
-          phase: "Orquestación",
-          actionSummary: "Ciclo interrumpido por error",
+          phase: "Rotación agotada",
+          actionSummary: "Ciclo detenido por error",
           detail: msg,
           frameThumb: thumb,
         });
@@ -1004,14 +1000,14 @@ export default function App() {
           }
           appendLog({
             step,
-            agentId: 5,
-            source: "Agente 5",
+            keyId: pool.activeKeyId,
+            source: "Sistema",
             level: "system",
             phase: "Cierre",
             actionSummary:
               cycleExecution.commandType === "blocked"
-                ? "Ejecución pausada por política de seguridad"
-                : "Tarea marcada como completada",
+                ? "Ejecución pausada por seguridad"
+                : "Instrucción completada",
             detail: cycleAudit?.logMessage || actionResult,
             frameThumb: thumb,
           });
@@ -1034,18 +1030,20 @@ export default function App() {
       setRunStatus("paused");
       appendLog({
         step,
-        agentId: null,
+        keyId: null,
         source: "Sistema",
         level: "security",
         phase: "Límite",
         actionSummary: `Pausa automática tras ${MAX_AUTONOMOUS_STEPS} ciclos`,
-        detail: "Puedes revisar el registro o reanudar con una nueva instrucción.",
+        detail: "Revisa el registro o continúa con una nueva instrucción.",
       });
     }
 
     if (abortControllerRef.current === controller) {
       abortControllerRef.current = null;
     }
+    attemptingKeyIdRef.current = null;
+    setAttemptingKeyId(null);
   }, [
     appendLog,
     autonomousConsent,
@@ -1054,16 +1052,17 @@ export default function App() {
     executeWorkspaceAction,
     instruction,
     notifyUser,
+    pool.activeKeyId,
     requestScreenPermission,
     screenPermission,
     sourceMode,
+    updateBackendSummary,
     uploadedFrameUrl,
   ]);
 
   const handleUploadFile = (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
-    if (!file) return;
-    if (!file.type.startsWith("image/")) return;
+    if (!file || !file.type.startsWith("image/")) return;
     const reader = new FileReader();
     reader.onload = () => {
       const result = typeof reader.result === "string" ? reader.result : null;
@@ -1072,7 +1071,7 @@ export default function App() {
         setSourceMode("upload");
         appendLog({
           step: currentStepRef.current,
-          agentId: null,
+          keyId: null,
           source: "Sistema",
           level: "system",
           phase: "Captura",
@@ -1092,19 +1091,14 @@ export default function App() {
     setProgressPercent(0);
     setCurrentStep(0);
     setEscapeBanner(null);
+    setLastDecisionSummary("");
     currentStepRef.current = 0;
     historyRef.current = [];
-    setAgents((prev) => prev.map((a) => ({ ...a, state: "idle", lastSummary: "", lastLatencyMs: null })));
     setCursor((prev) => ({ ...prev, visible: false, clicking: false, mode: "idle" }));
   };
 
   const isRunning = runStatus === "running";
   const canStart = instruction.trim().length > 0 && autonomousConsent && !isRunning && backendAvailable !== false;
-
-  const dedicatedReadyCount = useMemo(
-    () => agents.filter((a) => a.keyMode === "dedicated").length,
-    [agents]
-  );
 
   const viewTitle =
     activeView === "operacion"
@@ -1184,38 +1178,52 @@ export default function App() {
         </nav>
 
         <div className="p-4 border-t border-slate-200 space-y-2">
-          <p className="text-[11px] font-medium text-slate-500">Ranuras del servidor</p>
+          <p className="text-[11px] font-medium text-slate-500">Cola de rotación</p>
           <div className="space-y-1.5">
-            {agents.map((a) => (
-              <div key={a.id} className="flex items-center justify-between text-[11px]">
-                <span className="font-mono text-slate-600">Clave {a.id}</span>
+            {pool.slots.map((slot) => (
+              <div key={slot.id} className="flex items-center justify-between text-[11px]">
+                <span className="font-mono text-slate-700">
+                  {slot.label}
+                  {slot.id === pool.activeKeyId && slot.keyMode !== "missing" ? " *" : ""}
+                </span>
                 <span
                   className={
-                    a.keyMode === "dedicated"
+                    slot.health === "active"
                       ? "text-emerald-700 font-medium"
-                      : a.keyMode === "shared_fallback"
-                        ? "text-blue-700"
-                        : "text-slate-400"
+                      : slot.health === "cooldown"
+                        ? "text-amber-700 font-medium"
+                        : slot.health === "invalid"
+                          ? "text-red-700 font-medium"
+                          : slot.keyMode === "shared_fallback"
+                            ? "text-blue-700"
+                            : slot.keyMode === "dedicated"
+                              ? "text-slate-600"
+                              : "text-slate-400"
                   }
                 >
-                  {a.keyMode === "dedicated"
-                    ? "Dedicada"
-                    : a.keyMode === "shared_fallback"
-                      ? "Respaldo"
-                      : "Pendiente"}
+                  {slot.health === "active"
+                    ? "Activa"
+                    : slot.health === "cooldown"
+                      ? "En pausa"
+                      : slot.health === "invalid"
+                        ? "Inválida"
+                        : slot.keyMode === "shared_fallback"
+                          ? "Respaldo"
+                          : slot.keyMode === "dedicated"
+                            ? "Reserva"
+                            : "Pendiente"}
                 </span>
               </div>
             ))}
           </div>
-          <p className="text-[11px] text-slate-400 pt-1">
-            {dedicatedReadyCount}/5 claves propias activas
+          <p className="text-[11px] text-slate-400 pt-1 font-mono tabular-nums">
+            Rotaciones: {pool.totalRotations}
           </p>
         </div>
       </aside>
 
       {/* Main Column */}
       <div className="flex-1 flex flex-col min-w-0">
-        {/* Top Bar Contract */}
         <header className="h-14 bg-white border-b border-slate-200 px-4 lg:px-6 flex items-center justify-between gap-4 sticky top-0 z-30">
           <div className="flex items-center gap-3 min-w-0">
             <span className="lg:hidden font-bold text-slate-900 whitespace-nowrap">Centinela</span>
@@ -1226,7 +1234,6 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-3 shrink-0">
-            {/* Compact mobile navigation */}
             <div className="flex lg:hidden items-center gap-1">
               <button
                 type="button"
@@ -1279,9 +1286,7 @@ export default function App() {
           </div>
         </header>
 
-        {/* Scrollable Content */}
         <main className="flex-1 p-4 lg:p-6 space-y-5 max-w-[1480px] w-full mx-auto">
-          {/* Emergency Escape Notice */}
           {escapeBanner && (
             <div
               role="alert"
@@ -1304,27 +1309,24 @@ export default function App() {
             </div>
           )}
 
-          {/* Static / missing key notice */}
           {backendAvailable === false && (
             <div className="px-4 py-3 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-900">
               {backendMessage}
             </div>
           )}
 
-          {/* VIEW: OPERACIÓN */}
           {activeView === "operacion" && (
             <>
-              {/* Instruction Gate & Primary Controls */}
               <section className="bg-white border border-slate-200 rounded-lg p-4 lg:p-5 space-y-4">
                 <div className="flex flex-wrap items-baseline justify-between gap-3">
                   <div>
                     <h1 className="text-lg font-semibold text-slate-900">Instrucción inicial obligatoria</h1>
                     <p className="text-xs text-slate-500 mt-0.5">
-                      Los cinco agentes no capturan ni actúan hasta que definas la orden y concedas permisos. Pulsa{" "}
+                      Una sola clave Gemini analiza la pantalla, valida seguridad y ejecuta la acción. Si falla, pasa automáticamente a la siguiente clave. Pulsa{" "}
                       <kbd className="px-1.5 py-0.5 text-[11px] font-mono bg-slate-100 border border-slate-200 rounded text-slate-700">
                         Escape
                       </kbd>{" "}
-                      en cualquier momento para frenar la acción.
+                      para frenar al instante.
                     </p>
                   </div>
                   <span className={`text-xs whitespace-nowrap ${getRunStatusClass(runStatus)}`}>
@@ -1338,7 +1340,7 @@ export default function App() {
                     value={instruction}
                     onChange={(e) => setInstruction(e.target.value)}
                     disabled={isRunning}
-                    placeholder="Escribe primero qué deben hacer los cinco agentes (ej: Filtra tareas de prioridad alta y aprueba el presupuesto)..."
+                    placeholder="Escribe primero qué debe hacer el sistema (ej: Filtra tareas de prioridad alta y aprueba el presupuesto)..."
                     className="flex-1 px-3.5 py-2.5 text-sm bg-slate-50 border border-slate-200 rounded-md text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 disabled:opacity-70 resize-none"
                   />
                   <div className="flex md:flex-col gap-2 shrink-0 justify-end">
@@ -1373,36 +1375,31 @@ export default function App() {
                   </div>
                 </div>
 
-                <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-                  <div className="flex flex-wrap items-center gap-2 text-xs">
-                    <span className="text-slate-500">Ejemplos rápidos:</span>
-                    {QUICK_INSTRUCTIONS.map((sample) => (
-                      <button
-                        key={sample}
-                        type="button"
-                        disabled={isRunning}
-                        onClick={() => setInstruction(sample)}
-                        className="text-left text-xs text-blue-700 hover:underline disabled:opacity-40 cursor-pointer"
-                      >
-                        {sample}
-                      </button>
-                    ))}
-                  </div>
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="text-slate-500">Ejemplos rápidos:</span>
+                  {QUICK_INSTRUCTIONS.map((sample) => (
+                    <button
+                      key={sample}
+                      type="button"
+                      disabled={isRunning}
+                      onClick={() => setInstruction(sample)}
+                      className="text-left text-xs text-blue-700 hover:underline disabled:opacity-40 cursor-pointer"
+                    >
+                      {sample}
+                    </button>
+                  ))}
                 </div>
 
-                {/* Permission strip */}
                 <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-4 text-xs">
-                  <div className="flex flex-wrap items-center gap-4">
-                    <label className="inline-flex items-center gap-2 cursor-pointer text-slate-800 font-medium">
-                      <input
-                        type="checkbox"
-                        checked={autonomousConsent}
-                        onChange={(e) => setAutonomousConsent(e.target.checked)}
-                        className="w-4 h-4 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
-                      />
-                      <span>Autorizo la captura y control autónomo según esta instrucción</span>
-                    </label>
-                  </div>
+                  <label className="inline-flex items-center gap-2 cursor-pointer text-slate-800 font-medium">
+                    <input
+                      type="checkbox"
+                      checked={autonomousConsent}
+                      onChange={(e) => setAutonomousConsent(e.target.checked)}
+                      className="w-4 h-4 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+                    />
+                    <span>Autorizo la captura y control autónomo según esta instrucción</span>
+                  </label>
 
                   <div className="flex flex-wrap items-center gap-4 text-slate-600">
                     <button
@@ -1474,9 +1471,7 @@ export default function App() {
                 </div>
               </section>
 
-              {/* Main 2-column split */}
               <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-stretch">
-                {/* Left Viewport */}
                 <section className="xl:col-span-8 flex flex-col gap-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-1 p-0.5 bg-slate-200/70 rounded-md">
@@ -1584,7 +1579,7 @@ export default function App() {
                             <Monitor className="w-8 h-8 text-slate-400 mx-auto" />
                             <h3 className="text-sm font-semibold text-white">Compartir pantalla para análisis en vivo</h3>
                             <p className="text-xs text-slate-300 leading-relaxed">
-                              Concede el permiso del navegador para que los cinco agentes inspeccionen fotogramas reales de tu pantalla o ventana y registren las coordenadas de acción recomendadas.
+                              Concede el permiso del navegador para que la clave activa inspeccione tu pantalla o ventana y registre las coordenadas recomendadas.
                             </p>
                             <button
                               type="button"
@@ -1631,7 +1626,9 @@ export default function App() {
                         ) : (
                           <div className="text-center p-8 space-y-3">
                             <Upload className="w-8 h-8 text-slate-400 mx-auto" />
-                            <p className="text-xs text-slate-600">Selecciona una imagen de pantalla para analizarla con los cinco agentes.</p>
+                            <p className="text-xs text-slate-600">
+                              Selecciona una imagen de pantalla para analizarla con la clave activa.
+                            </p>
                             <button
                               type="button"
                               onClick={() => fileInputRef.current?.click()}
@@ -1646,18 +1643,20 @@ export default function App() {
                   </div>
                 </section>
 
-                {/* Right: 5 Gemini Agents */}
                 <div className="xl:col-span-4">
-                  <AgentPipelinePanel
-                    agents={agents}
+                  <KeyRotationPanel
+                    pool={pool}
                     currentStep={currentStep}
                     progressPercent={progressPercent}
-                    activeModel={activeModel}
+                    isRunning={isRunning}
+                    attemptingKeyId={attemptingKeyId}
+                    lastDecisionSummary={lastDecisionSummary}
+                    onManualRotate={() => void handleManualRotate()}
+                    onResetPool={() => void handleResetPool()}
                   />
                 </div>
               </div>
 
-              {/* Quiet Security & Server Status Line */}
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 px-1">
                 <div className="inline-flex items-center gap-1.5">
                   {backendAvailable ? (
@@ -1665,31 +1664,24 @@ export default function App() {
                   ) : (
                     <ShieldCheck className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                   )}
-                  <span>{backendMessage || "Comprobando ranuras de Gemini en el servidor..."}</span>
+                  <span>{backendMessage || "Comprobando cola de claves Gemini en el servidor..."}</span>
                 </div>
                 <span className="font-mono tabular-nums">
                   Freno rápido: <strong className="text-slate-700">Escape</strong>
                 </span>
               </div>
 
-              {/* Full-width Real-time Log */}
-              <AuditLogTable
-                logs={logs}
-                instruction={instruction}
-                onClearLogs={() => setLogs([])}
-                compact
-              />
+              <AuditLogTable logs={logs} instruction={instruction} onClearLogs={() => setLogs([])} compact />
             </>
           )}
 
-          {/* VIEW: ENTORNO VIVO */}
           {activeView === "entorno" && (
             <div className="space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <h1 className="text-lg font-semibold text-slate-900">Entorno vivo interactivo</h1>
                   <p className="text-xs text-slate-500">
-                    Manipula directamente el tablero o vuelve a Operación para que los cinco agentes lo controlen de forma autónoma.
+                    Manipula directamente el tablero o vuelve a Operación para que la clave activa lo controle de forma autónoma.
                   </p>
                 </div>
                 <button
@@ -1734,12 +1726,10 @@ export default function App() {
             </div>
           )}
 
-          {/* VIEW: REGISTRO */}
           {activeView === "registro" && (
             <AuditLogTable logs={logs} instruction={instruction} onClearLogs={() => setLogs([])} />
           )}
 
-          {/* VIEW: GITHUB */}
           {activeView === "github" && <GitHubDeployView />}
         </main>
       </div>
